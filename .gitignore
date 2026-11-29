@@ -1,0 +1,15 @@
+.env
+.venv/
+.env.*
+!.env.example
+data/
+__pycache__/
+*.pyc
+.DS_Store
+.ruff_cache/
+*.session*
+*.sqlite*
+*.db
+*.db-*
+*.pdf
+*.docx

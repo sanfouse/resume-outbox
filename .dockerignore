@@ -1,0 +1,13 @@
+.git
+.env*
+.venv
+data
+**/__pycache__
+tests
+.ruff_cache
+**/*.session*
+**/*.sqlite*
+**/*.db
+**/*.db-*
+**/*.pdf
+**/*.docx

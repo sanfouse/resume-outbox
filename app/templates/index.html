@@ -1,0 +1,92 @@
+{% macro action(path,label,cls='quiet',item=none) -%}
+<form method="post" action="{{ path }}" class="inline">{% if item %}<input type="hidden" name="item" value="{{ item }}">{% endif %}<button class="{{ cls }}">{{ label }}</button></form>
+{%- endmacro %}
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="local-token" content="{{ token }}"><meta name="theme-color" content="#f6f7f3">
+<title>Отклики · Рабочая очередь</title>
+<link rel="stylesheet" href="/static/app.css"><script src="/static/app.js" defer></script>
+</head>
+<body>
+<header><div class="shell header-inner">
+<a class="brand" href="/" aria-label="Отклики, главная"><span class="brand-mark" aria-hidden="true"><i></i></span>Отклики</a>
+<button id="account-button" class="account" data-panel="account"><span class="dot {{ 'green' if tg.user }}">{{ '' }}</span>{{ tg.user or 'Подключить Telegram' }} <span aria-hidden="true">↗</span></button>
+</div></header>
+<main class="shell" id="workspace" data-tab="{{ tab }}" data-revision='{{ revision|tojson }}'>
+<div class="page-heading"><div><h1>Рабочая очередь</h1>
+<p class="subline">{% if scanning %}<span class="dot green"></span> Идёт проверка {{ activity }}{% elif settings.last_scan %}Последняя проверка <time data-time="{{ settings.last_scan }}"></time>{% else %}Поиск ещё не запускался{% endif %}</p></div>
+{{ action('/scan', 'Проверка…' if scanning else 'Проверить сейчас','primary scan') }}</div>
+{% if flood %}<div class="notice">Telegram поставил запросы на паузу до <time data-time="{{ flood }}"></time>. Очередь продолжит работу автоматически.</div>{% endif %}
+{% if error or tg.error and tg.user %}<div class="notice">{{ error or tg.error }}</div>{% endif %}
+{% for src in sources if src.error %}<div class="notice">{{ src.title }} · {{ src.error }}</div>{% endfor %}
+<div class="layout">
+<section class="queue" aria-label="Отклики">
+<nav class="tabs" aria-label="Статусы откликов">{% for key,label in [('queue','В работе'),('sent','Отправлены'),('skipped','Пропущены')] %}<a href="/?tab={{ key }}" class="{{ 'active' if tab==key }}" {% if tab==key %}aria-current="page"{% endif %}>{{ label }} <b>{{ counts[key] }}</b></a>{% endfor %}</nav>
+{% if status_options|length > 1 %}
+<details id="status-filter">
+  <summary id="status-filter-summary">Статусы <span>{% if selected|length == 1 %}{{ labels[selected[0]] }}{% elif selected %}Выбрано · {{ selected|length }}{% else %}Все{% endif %}</span></summary>
+  <form method="get" action="/">
+    <input type="hidden" name="tab" value="{{ tab }}">
+    <fieldset aria-label="Статусы в работе">
+      {% for key in status_options %}
+      <label><input type="checkbox" id="filter-{{ key }}" name="status" value="{{ key }}" {% if key in selected %}checked{% endif %}>{{ labels[key] }} <small>{{ status_counts.get(key, 0) }}</small></label>
+      {% endfor %}
+    </fieldset>
+    <div class="filter-actions"><button class="small-primary" id="apply-status-filter">Применить</button> <a id="reset-status-filter" href="/?tab={{ tab }}">Сбросить</a></div>
+  </form>
+</details>
+{% endif %}
+{% if not cards %}
+<div class="empty">
+<div class="tray-art" aria-hidden="true"><div class="sheet sheet-back"></div><div class="sheet sheet-front"><i></i><i></i><i></i></div><div class="tray"></div></div>
+{% if selected and status_options|length > 1 %}
+<h2>Нет откликов с выбранными статусами</h2>
+<a class="outline" href="/?tab={{ tab }}">Показать все в работе</a>
+{% elif tab=='queue' %}
+<h2>{{ 'Черновиков пока нет' if ready else 'Подготовьте первый отклик' }}</h2>
+<p>{{ 'Запустите поиск, чтобы получить отклики на подходящие вакансии.' if ready else 'Подключите Telegram, загрузите резюме и добавьте чаты с вакансиями.' }}</p>
+{% if not ready %}<button class="outline" data-panel="{{ 'account' if not tg.user or not ai_key else 'resume' if not resume else 'sources' }}">Продолжить настройку <span aria-hidden="true">→</span></button>{% endif %}
+{% elif tab=='sent' %}<h2>Отправленных откликов пока нет</h2><p>Здесь появятся письма, которые принял Telegram.</p>
+{% else %}<h2>Пропущенных вакансий пока нет</h2><p>Сюда попадают карточки, которые вы пропустили.</p>{% endif %}
+</div>
+{% else %}
+{% if tab=='queue' %}<div class="bulk"><label><input type="checkbox" id="select-all"> Выбрать все</label><form method="post" action="/queue/apply" id="bulk-send"><button class="small-primary" disabled>Отправить выбранные</button></form></div>{% endif %}
+<div class="cards">{% for c in cards %}<article class="card" data-id="{{ c.id }}">
+<div class="card-top"><div><span class="status {{ c.status }}">{{ labels[c.status] }}</span> <a href="{{ c.url }}" target="_blank" rel="noreferrer">{{ c.source_name }} ↗</a></div><time data-time="{{ c.posted }}"></time></div>
+<div class="card-title">{% if c.status in ('draft','failed') and c.target %}<input type="checkbox" class="select-item" name="item" form="bulk-send" value="{{ c.id }}" aria-label="Выбрать {{ c.title }}">{% endif %}<h2>{{ c.title or c.post.splitlines()[0]|truncate(90) }}</h2></div>
+{% set recipient=c.delivered_target or c.target %}
+{% if recipient or c.status in ('draft','failed') %}<div class="recipient">Личное сообщение <strong>{% if recipient and recipient.startswith('@') %}<a href="https://t.me/{{ recipient[1:] }}" target="_blank" rel="noreferrer">{{ recipient }}</a>{% else %}{{ recipient or 'Нужно уточнить получателя' }}{% endif %}</strong></div>{% endif %}
+{% if c.evidence %}<blockquote>{{ c.evidence }}</blockquote>{% endif %}
+{% if c.note %}<p class="card-note">{{ c.note }}</p>{% endif %}
+{% if c.letter %}<p class="letter">{{ c.letter }}</p><div class="attachment"><span aria-hidden="true">▤</span> {{ c.filename }}</div>{% endif %}
+<details><summary>Текст вакансии</summary><p class="post">{{ c.post }}</p></details>
+{% if c.delivery_note %}<p class="notice">{{ c.delivery_note }}</p>{% endif %}
+{% if c.test_state %}<p class="test-status">В Избранное · {{ labels[c.test_state] }}{% if c.test_detail %}. {{ c.test_detail }}{% endif %}</p>{% endif %}
+<div class="card-actions">
+{% if c.status in ('draft','failed') %}
+<button class="outline" data-panel="edit" data-item="{{ c.id }}">Изменить</button>
+{% if c.target %}{{ action('/queue/apply','Отправить в личку','quiet',c.id) }}{% else %}{{ action('/items/'~c.id~'/find-contact','Найти получателя','outline') }}{% endif %}
+{% if not c.test_state or c.test_state=='failed' %}{{ action('/queue/test','В Избранное','quiet',c.id) }}{% endif %}
+{{ action('/items/'~c.id~'/skip','Пропустить') }}
+{% elif c.status=='analysis_error' %}{{ action('/items/'~c.id~'/retry','Повторить разбор','outline') }}{{ action('/items/'~c.id~'/skip','Пропустить') }}
+{% elif c.status=='unknown' %}
+{% if c.peer %}<a class="outline" target="_blank" rel="noreferrer" href="{{ 'https://t.me/'~c.delivered_target[1:] if c.delivered_target.startswith('@') else 'tg://openmessage?user_id='~c.peer }}">Открыть переписку ↗</a>{% endif %}
+{{ action('/items/'~c.id~'/confirm','Подтвердить доставку') }}{{ action('/items/'~c.id~'/dismiss','Закрыть без повтора') }}
+{% endif %}
+</div>
+</article>{% endfor %}</div>
+{% if pages>1 %}<nav class="pagination">{% if page>1 %}<a href="/?{{ page_query }}&amp;page={{ page-1 }}">← Назад</a>{% endif %}<span>{{ page }} / {{ pages }}</span>{% if page<pages %}<a href="/?{{ page_query }}&amp;page={{ page+1 }}">Дальше →</a>{% endif %}</nav>{% endif %}
+{% endif %}</section>
+<aside><section class="side-card"><h2>Настройки поиска</h2>
+{% for key,icon,label,value in [('resume','file','Резюме',resume.filename if resume else 'Загрузить PDF или DOCX'),('sources','chats','Чаты',('Подключено: '~sources|length) if sources else 'Добавить источники'),('filters','filter','Фильтры',settings.required|replace('\n',', ') or ('Есть стоп-слова' if settings.excluded else 'Слова и исключения'))] %}
+<button class="setting" data-panel="{{ key }}"><span class="tile"><i class="glyph {{ icon }}"></i></span><span class="setting-text"><strong>{{ label }}</strong><small>{{ value }}</small></span><span class="chev" aria-hidden="true">›</span></button>{% endfor %}
+</section><section class="side-card modes"><h2>Автоматизация</h2>
+{% for key,label,hint,on in [('background','Фоновый поиск','Каждые 5 минут',settings.background),('auto','Автоотправка','Только новые вакансии',settings.auto_since)] %}
+<form method="post" action="/mode/{{ key }}" class="mode"><div><strong>{{ label }}</strong><small>{{ hint }}</small></div><input type="hidden" name="enabled" value="{{ 0 if on else 1 }}"><button class="switch {{ 'on' if on }}" role="switch" aria-checked="{{ 'true' if on else 'false' }}" aria-label="{{ label }}"><i></i></button></form>{% endfor %}
+</section></aside>
+</div></main>
+<dialog id="drawer" aria-labelledby="panel-title"><div id="panel-body"></div></dialog>
+<div id="toast" role="status" aria-live="polite" hidden></div>
+</body></html>

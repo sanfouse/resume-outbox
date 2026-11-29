@@ -1,0 +1,15 @@
+name: resume-outbox
+services:
+  app:
+    build: .
+    env_file:
+      - path: .env
+        required: false
+    ports:
+      - "127.0.0.1:8080:8080"
+    volumes:
+      - application:/data
+    restart: unless-stopped
+    init: true
+volumes:
+  application:

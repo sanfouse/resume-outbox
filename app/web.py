@@ -1,4 +1,5 @@
 import asyncio
+import hashlib
 import os
 import secrets
 import time
@@ -20,6 +21,17 @@ from .telegram import Telegram, describe
 
 BASE = Path(__file__).parent
 templates = Jinja2Templates(directory=BASE / "templates")
+
+
+def reload_candidates(db, cutoff, source_ids):
+    marks = ",".join("?" for _ in source_ids)
+    rows = db.all(f"""SELECT i.id, i.state FROM items i
+        WHERE i.source IN ({marks}) AND i.posted>=?
+        AND i.state IN ('ignored','analysis_error','skipped')
+        AND NOT EXISTS (SELECT 1 FROM jobs j WHERE j.item=i.id) ORDER BY i.id""",
+        (*source_ids, cutoff))
+    payload = ";".join(f"{row['id']}:{row['state']};" for row in rows).encode("ascii")
+    return len(rows), hashlib.sha256(payload).hexdigest()
 
 
 def make_app(directory=None, adapters=None):
@@ -48,6 +60,7 @@ def make_app(directory=None, adapters=None):
         )
         app.state.engine = Engine(db, tg, ai)
         app.state.token = secrets.token_urlsafe(32)
+        app.state.reload_plans = {}
         app.state.engine.start()
         try:
             yield
@@ -114,9 +127,18 @@ def make_app(directory=None, adapters=None):
         s = e.db.settings()
         return {
             "request": request,
+            "reload_plan": True,
             "settings": s,
             "tg": e.tg,
             "login_revision": login_revision(),
+            "reload_pending": e.db.one("SELECT count(*) FROM sources WHERE active=1 AND reload_pending=1")[0],
+            "maintenance": {
+                "queued": e.db.one("SELECT count(*) FROM jobs WHERE state='queued'")[0],
+                "sending": e.db.one("SELECT count(*) FROM jobs WHERE state='sending'")[0],
+                "removable": e.db.one("SELECT count(*) FROM items i WHERE NOT EXISTS (SELECT 1 FROM jobs j WHERE j.item=i.id)")[0],
+                "protected": e.db.one("SELECT count(*) FROM items i WHERE EXISTS (SELECT 1 FROM jobs j WHERE j.item=i.id)")[0],
+                "revision": e.db.conn.total_changes,
+            },
             "ai_key": bool(e.ai.key),
             "ai_url": getattr(e.ai, "url", "https://api.deepseek.com/chat/completions"),
             "ai_model": getattr(e.ai, "model", "deepseek-flash"),
@@ -413,11 +435,116 @@ def make_app(directory=None, adapters=None):
     @web.post("/scan")
     async def scan():
         e = engine()
+        if e.db.settings()["processing_paused"]:
+            raise ValueError("Сначала возобновите обработку.")
         if problem := e.readiness():
             raise ValueError(problem)
         if not e.scanning:
             e.requested = True
         return {"message": "Проверка поставлена в очередь."}
+
+    @web.post("/scan/reload/preview")
+    async def preview_reload(request: Request):
+        form = await request.form()
+        e = engine()
+        if e.db.settings()["processing_paused"]:
+            raise ValueError("Сначала возобновите обработку.")
+        if problem := e.readiness():
+            raise ValueError(problem)
+        if e.scanning or e.requested:
+            raise ValueError("Дождитесь завершения текущей проверки.")
+        try:
+            ids = sorted(set(int(value) for value in form.getlist("source")))
+            days = int(form.get("days", "3"))
+        except (TypeError, ValueError):
+            raise ValueError("Проверьте выбранные чаты и период.") from None
+        if not ids or len(ids) > 500 or days not in {0, 1, 3, 7, 30, 90}:
+            raise ValueError("Выберите от 1 до 500 чатов и допустимый период.")
+        marks = ",".join("?" for _ in ids)
+        active = e.db.all(f"SELECT id FROM sources WHERE active=1 AND id IN ({marks}) ORDER BY id", ids)
+        if [row["id"] for row in active] != ids:
+            raise ValueError("Список чатов изменился. Обновите страницу.")
+        reload_history = form.get("reload_history") == "1"
+        reprocess = form.get("reprocess") == "1"
+        if not reload_history and not reprocess:
+            raise ValueError("Выберите загрузку истории или повторный разбор.")
+        cutoff = int(time.time()) - days * 86400 if days else 1
+        count, fingerprint = reload_candidates(e.db, cutoff, ids) if reprocess else (0, "")
+        plans = web.state.reload_plans
+        now = time.time()
+        for key, value in list(plans.items()):
+            if now - value["created"] > 300:
+                del plans[key]
+        if len(plans) >= 100:
+            raise ValueError("Слишком много ожидающих подтверждений. Повторите позже.")
+        plan_id = secrets.token_urlsafe(24)
+        plans[plan_id] = {"created": now, "ids": ids, "days": days, "cutoff": cutoff,
+                          "reload_history": reload_history, "reprocess": reprocess,
+                          "count": count, "fingerprint": fingerprint}
+        return {"plan": plan_id, "chats": len(ids), "days": days, "count": count,
+                "reload_history": reload_history, "reprocess": reprocess}
+
+    @web.post("/scan/reload")
+    async def reload_vacancies(request: Request):
+        form = await request.form()
+        if form.get("confirmed") != "1":
+            raise ValueError("Подтвердите повторную загрузку.")
+        plan = web.state.reload_plans.pop(str(form.get("plan", "")), None)
+        if not plan or time.time() - plan["created"] > 300:
+            raise ValueError("Подтверждение устарело. Повторите выбор.")
+        e = engine()
+        if e.db.settings()["processing_paused"]:
+            raise ValueError("Сначала возобновите обработку.")
+        if problem := e.readiness():
+            raise ValueError(problem)
+        if e.scanning or e.requested:
+            raise ValueError("Дождитесь завершения текущей проверки.")
+        ids, cutoff = plan["ids"], plan["cutoff"]
+        marks = ",".join("?" for _ in ids)
+        active = e.db.all(f"SELECT id FROM sources WHERE active=1 AND id IN ({marks}) ORDER BY id", ids)
+        if [row["id"] for row in active] != ids:
+            raise ValueError("Список чатов изменился. Повторите выбор.")
+        if plan["reprocess"]:
+            count, fingerprint = reload_candidates(e.db, cutoff, ids)
+            if count != plan["count"] or fingerprint != plan["fingerprint"]:
+                raise ValueError("Список для повторного разбора изменился. Повторите выбор.")
+        with e.db.conn as conn:
+            count = 0
+            if plan["reprocess"]:
+                count = conn.execute(f"""UPDATE items SET state='pending', note='', auto_eligible=0
+                    WHERE source IN ({marks}) AND posted>=? AND state IN ('ignored','analysis_error','skipped')
+                    AND NOT EXISTS (SELECT 1 FROM jobs WHERE jobs.item=items.id)""", (*ids, cutoff)).rowcount
+            if plan["reload_history"]:
+                conn.execute(f"UPDATE sources SET cursor=0,start_at=?,reload_pending=1 WHERE active=1 AND id IN ({marks})", (cutoff, *ids))
+        if plan["reload_history"]:
+            e.requested_sources = set(ids)
+            e.requested = True
+        return {"message": f"Готово: выбранных чатов {len(ids)}, записей поставлено на повторный разбор: {count}."}
+
+    @web.post("/maintenance/pause")
+    async def pause_processing(request: Request):
+        e = engine()
+        paused = (await request.form()).get("paused") == "1"
+        e.set_paused(paused)
+        return {"message": "Обработка приостановлена." if paused else "Обработка возобновлена."}
+
+    @web.post("/maintenance/{action}")
+    async def maintenance(action: str, request: Request):
+        if action not in {"clear-queue", "delete-items"}:
+            raise ValueError("Неизвестное действие.")
+        f = await request.form()
+        e = engine()
+        if not e.db.settings()["processing_paused"]:
+            raise ValueError("Перед очисткой приостановите обработку.")
+        if str(f.get("revision", "")) != str(e.db.conn.total_changes):
+            raise ValueError("Данные изменились. Обновите страницу и подтвердите действие снова.")
+        if f.get("confirmed") != "1":
+            raise ValueError("Подтвердите очистку.")
+        if action == "clear-queue":
+            changed = e.db.run("DELETE FROM jobs WHERE state='queued'").rowcount
+            return {"message": f"Удалено заданий из очереди: {changed}."}
+        changed = e.db.run("DELETE FROM items WHERE NOT EXISTS (SELECT 1 FROM jobs WHERE jobs.item=items.id)").rowcount
+        return {"message": f"Удалено вакансий без истории отправки: {changed}."}
 
     @web.post("/queue/{kind}")
     async def queue(kind: str, request: Request):

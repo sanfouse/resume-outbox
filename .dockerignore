@@ -1,13 +1,12 @@
-.git
-.env*
-.venv
-data
-**/__pycache__
-tests
-.ruff_cache
-**/*.session*
-**/*.sqlite*
-**/*.db
-**/*.db-*
-**/*.pdf
-**/*.docx
+# Only runtime files are sent to the builder.
+**
+!Dockerfile
+!requirements.txt
+!app/
+!app/*.py
+!app/templates/
+!app/templates/*.html
+!app/static/
+!app/static/*.css
+!app/static/*.js
+!app/static/*.txt

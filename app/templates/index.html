@@ -18,6 +18,38 @@
 <div class="page-heading"><div><h1>Рабочая очередь</h1>
 <p class="subline">{% if scanning %}<span class="dot green"></span> Идёт проверка {{ activity }}{% elif settings.last_scan %}Последняя проверка <time data-time="{{ settings.last_scan }}"></time>{% else %}Поиск ещё не запускался{% endif %}</p></div>
 {{ action('/scan', 'Проверка…' if scanning else 'Проверить сейчас','primary scan') }}</div>
+{% if reload_plan is defined %}
+<form method="post" action="/scan/reload" class="reload-vacancies" data-reload-plan>
+<strong>Повторная загрузка и разбор</strong>
+<small>Заново прочитайте историю выбранных чатов и при желании повторите разбор сохранённых записей. Готовые черновики и история заданий сохраняются. Повторно обработанные вакансии не отправляются автоматически.</small>
+<label>Период <select name="days"><option value="1">1 день</option><option value="3" selected>3 дня</option><option value="7">7 дней</option><option value="30">30 дней</option><option value="90">90 дней</option><option value="0">Вся доступная история</option></select></label>
+<fieldset><legend>Активные чаты</legend>{% for src in sources %}<label><input type="checkbox" name="source" value="{{ src.id }}" checked> {{ src.title }}</label>{% else %}<small>Добавьте чаты в настройках.</small>{% endfor %}</fieldset>
+<label><input type="checkbox" name="reload_history" value="1" checked> Заново загрузить историю из Telegram</label>
+<label><input type="checkbox" name="reprocess" id="reload-reprocess" value="1"> Повторно разобрать отклонённые, пропущенные и с ошибкой без заданий</label>
+<small>Новые и повторно разбираемые записи отправляются модели и могут стоить денег; повторный разбор использует сохранённый текст и резюме. Список диалогов можно обновить во вкладке «Чаты».{% if reload_pending %} Не завершена повторная загрузка чатов: {{ reload_pending }}.{% endif %}</small>
+<button class="outline" {% if scanning or settings.processing_paused or not sources %}disabled{% endif %}>Проверить выбор и продолжить</button></form>
+{% else %}
+{% if reload_pending is defined %}
+<form method="post" action="/scan/reload" class="reload-vacancies" data-confirm="Заново прочитать активные чаты за последние три дня? {% if reprocess_count is defined %}При выбранной опции на повторный разбор попадут не более {{ reprocess_count }} ранее отклонённых или ошибочных записей без заданий; это вызовет дополнительные запросы к модели.{% endif %} Черновики и история сохраняются, автоматической отправки повторно обработанных вакансий не будет.">
+{% if reprocess_count is defined %}<input type="hidden" name="reprocess_token" value="{{ reprocess_token }}"><input type="hidden" name="cutoff" value="{{ reload_cutoff }}">{% endif %}
+<button class="outline" {% if scanning or settings.processing_paused %}disabled{% endif %}>Загрузить вакансии заново</button>
+{% if reprocess_count is defined %}<label><input type="checkbox" name="reprocess" id="reload-reprocess" value="1" {% if scanning or settings.processing_paused %}disabled{% endif %}> Повторно разобрать отклонённые и с ошибкой ({{ reprocess_count }})</label>{% endif %}
+<small>Активные чаты за последние 3 дня; существующие черновики и история сохраняются. Повторный разбор использует сохранённый текст и не запускает автоотправку.{% if reload_pending %} Не завершена повторная загрузка чатов: {{ reload_pending }}.{% endif %}</small></form>
+{% endif %}
+{% endif %}
+{% if maintenance is defined %}
+<section class="side-card maintenance" aria-label="Управление обработкой">
+<h2>Обработка и очистка</h2>
+<p>{% if settings.processing_paused %}Обработка на паузе.{% else %}Обработка включена.{% endif %} Ожидают отправки: {{ maintenance.queued }}; отправляются: {{ maintenance.sending }}.</p>
+<p>Пауза не отменяет уже начатую отправку или запрос к сервису. Начатая отправка может завершиться; её статус сохранится. Результат разбора на паузе не применяется.</p>
+<form method="post" action="/maintenance/pause"><input type="hidden" name="paused" value="{{ 0 if settings.processing_paused else 1 }}"><button class="outline">{{ 'Возобновить обработку' if settings.processing_paused else 'Приостановить обработку' }}</button></form>
+{% if settings.processing_paused %}
+<p>Вакансий без истории отправки: {{ maintenance.removable }}. С историей заданий (в том числе ошибки и ожидающие): {{ maintenance.protected }} — останутся.</p>
+<form method="post" action="/maintenance/clear-queue" data-confirm="Удалить ожидающие задания отправки: {{ maintenance.queued }}? Черновики останутся. Отправки в процессе и история не изменятся."><input type="hidden" name="revision" value="{{ maintenance.revision }}"><button class="outline" {% if not maintenance.queued %}disabled{% endif %}>Очистить ожидающую очередь ({{ maintenance.queued }})</button></form>
+<form method="post" action="/maintenance/delete-items" data-confirm="Безвозвратно удалить вакансии без заданий: {{ maintenance.removable }}? Вакансии с историей отправки или заданиями останутся; позиции чтения чатов не сбрасываются."><input type="hidden" name="revision" value="{{ maintenance.revision }}"><button class="outline" {% if not maintenance.removable %}disabled{% endif %}>Удалить вакансии без заданий ({{ maintenance.removable }})</button></form>
+{% endif %}
+</section>
+{% endif %}
 {% if flood %}<div class="notice">Telegram поставил запросы на паузу до <time data-time="{{ flood }}"></time>. Очередь продолжит работу автоматически.</div>{% endif %}
 {% if error or tg.error and tg.user %}<div class="notice">{{ error or tg.error }}</div>{% endif %}
 {% for src in sources if src.error %}<div class="notice">{{ src.title }} · {{ src.error }}</div>{% endfor %}

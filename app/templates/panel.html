@@ -57,7 +57,7 @@
 {% if sources %}<ul class="source-list">{% for src in sources %}<li data-username="{{ src.username or '' }}"><span>{{ src.title }}</span><form method="post" action="/sources/{{ src.id }}/remove"><button class="quiet" aria-label="Убрать {{ src.title }}">Убрать</button></form></li>{% endfor %}</ul>{% endif %}
 <form action="/sources" method="post"><label>Ссылки или @username, по одному на строку<textarea name="refs" rows="4" placeholder="@jobs_chat&#10;https://t.me/jobs_channel"></textarea></label>
 <button type="button" class="outline" data-go-chats="{{ go_chats|join(' ') }}">Подставить список для Go</button>
-<button type="button" id="load-dialogs" class="outline">Выбрать из диалогов</button><div id="dialog-list"></div><button class="primary">Добавить чаты</button></form>
+<button type="button" id="load-dialogs" class="outline">Обновить список диалогов</button><div id="dialog-list"></div><button class="primary">Добавить чаты</button></form>
 {% elif panel=='filters' %}
 <h3>Слова для отбора вакансий</h3><p>Поиск учитывает границы слов и игнорирует регистр. Пустой фильтр пропускает все публикации на разбор.</p>
 <form action="/filters" method="post"><label>Обязательные условия<textarea rows="4" name="required" placeholder="Go | Golang&#10;Backend">{{ settings.required }}</textarea><small>Каждая строка обязательна. Через | можно задать варианты.</small></label>

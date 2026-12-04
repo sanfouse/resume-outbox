@@ -50,8 +50,8 @@ class Engine:
             return "Загрузите резюме и подтвердите его текст."
         if not self.db.one("SELECT 1 FROM sources WHERE active=1"):
             return "Добавьте хотя бы один чат с вакансиями."
-        if not self.ai.key:
-            return "Добавьте ключ DeepSeek в разделе «Аккаунт»."
+        if getattr(self.ai, "auth", "bearer") == "bearer" and not self.ai.key:
+            return "Добавьте ключ API в разделе «Аккаунт»."
         return ""
 
     async def scan_if_due(self):
@@ -164,7 +164,7 @@ class Engine:
             result = await self.ai.analyze(row["post"], row["text"])
         except httpx.RequestError as exc:
             raise ValueError(
-                "Не удалось связаться с DeepSeek. Повторите поиск."
+                "Не удалось связаться с API модели. Повторите поиск."
             ) from exc
         target, evidence, note = contact_details(row["post"], row["author"], result)
         changed = self.db.run(

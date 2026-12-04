@@ -28,6 +28,10 @@ class Store:
                 deepseek_key TEXT NOT NULL DEFAULT ''
             );
             INSERT OR IGNORE INTO connections (id) VALUES (1);
+            CREATE TABLE IF NOT EXISTS ai_config (
+                id INTEGER PRIMARY KEY CHECK(id=1), url TEXT NOT NULL,
+                model TEXT NOT NULL, auth TEXT NOT NULL, api_key TEXT NOT NULL
+            );
             CREATE TABLE IF NOT EXISTS sources (
                 id INTEGER PRIMARY KEY, title TEXT NOT NULL, username TEXT, cursor INTEGER DEFAULT 0,
                 start_at REAL NOT NULL, active INTEGER DEFAULT 1, error TEXT DEFAULT ''

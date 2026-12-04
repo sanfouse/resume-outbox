@@ -90,6 +90,41 @@ class AccountSetupTests(unittest.IsolatedAsyncioTestCase):
             self.assertNotIn(key, body)
             self.assertNotIn(self.params["api_hash"], body)
 
+    async def test_custom_api_settings_do_not_leak_or_reuse_key_on_address_change(self):
+        data = {"url": "https://example.test/v1/chat/completions", "model": "model-a", "auth": "bearer", "key": "secret-custom-key"}
+        response = await self.http.post("/account/ai", data=data)
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertNotIn(data["key"], await self.panel())
+        self.assertEqual(self.app.state.engine.ai.key, data["key"])
+        changed = await self.http.post("/account/ai", data=data | {"url": "https://other.test/v1/chat/completions", "key": ""})
+        self.assertEqual(changed.status_code, 400)
+        self.assertNotIn(data["key"], changed.text)
+        bad = await self.http.post("/account/ai", data=data | {"url": "https://user:password@example.test/v1"})
+        self.assertEqual(bad.status_code, 400)
+        await self.stop()
+        await self.start()
+        self.assertEqual(self.app.state.engine.ai.url, data["url"])
+        self.assertEqual(self.app.state.engine.ai.key, data["key"])
+        self.assertNotIn(data["key"], await self.panel())
+        response = await self.http.post("/account/ai", data=data | {"auth": "none", "key": ""})
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(self.app.state.engine.ai.key, "")
+
+    async def test_no_auth_api_setup_guides_to_missing_resume_and_source(self):
+        engine = self.app.state.engine
+        engine.tg.user = "Тест"
+        engine.ai.auth, engine.ai.key = "none", ""
+        page = (await self.http.get("/")).text
+        self.assertIn('data-panel="resume">Продолжить настройку', page)
+        with engine.db.conn as conn:
+            resume = conn.execute(
+                "INSERT INTO resumes(filename, original, text) VALUES(?,?,?)",
+                ("test.docx", b"test", "Текст резюме"),
+            ).lastrowid
+            conn.execute("UPDATE settings SET resume=? WHERE id=1", (resume,))
+        page = (await self.http.get("/")).text
+        self.assertIn('data-panel="sources">Продолжить настройку', page)
+
     async def test_invalid_params_can_be_corrected_without_restart(self):
         invalid = await self.http.post(
             "/account/qr", data=self.params | {"api_hash": "x"}

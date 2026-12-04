@@ -4,7 +4,7 @@ import secrets
 import time
 from contextlib import asynccontextmanager
 from pathlib import Path
-from urllib.parse import urlencode
+from urllib.parse import urlencode, urlsplit
 
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
@@ -36,11 +36,14 @@ def make_app(directory=None, adapters=None):
             if stored["api_id"]
             else (os.getenv("TG_API_ID", ""), os.getenv("TG_API_HASH", ""))
         )
+        config = db.one("SELECT * FROM ai_config WHERE id=1")
         tg, ai = adapters or (
             Telegram(path, *tg_params),
             DeepSeek(
-                stored["deepseek_key"] or os.getenv("DEEPSEEK_API_KEY", ""),
-                os.getenv("DEEPSEEK_MODEL") or "deepseek-flash",
+                config["api_key"] if config else (stored["deepseek_key"] or os.getenv("DEEPSEEK_API_KEY", "")),
+                config["model"] if config else (os.getenv("DEEPSEEK_MODEL") or "deepseek-flash"),
+                url=config["url"] if config else "https://api.deepseek.com/chat/completions",
+                auth=config["auth"] if config else "bearer", legacy=not bool(config),
             ),
         )
         app.state.engine = Engine(db, tg, ai)
@@ -115,6 +118,9 @@ def make_app(directory=None, adapters=None):
             "tg": e.tg,
             "login_revision": login_revision(),
             "ai_key": bool(e.ai.key),
+            "ai_url": getattr(e.ai, "url", "https://api.deepseek.com/chat/completions"),
+            "ai_model": getattr(e.ai, "model", "deepseek-flash"),
+            "ai_auth": getattr(e.ai, "auth", "bearer"),
             "token": web.state.token,
             "sources": e.db.all(
                 "SELECT * FROM sources WHERE active=1 ORDER BY title COLLATE NOCASE"
@@ -224,11 +230,53 @@ def make_app(directory=None, adapters=None):
             raise ValueError("Вставьте ключ DeepSeek одним значением без пробелов.")
         e = engine()
         e.db.run("UPDATE connections SET deepseek_key=? WHERE id=1", (key,))
+        e.db.run("DELETE FROM ai_config WHERE id=1")
         e.ai.key = key
+        e.ai.url = "https://api.deepseek.com/chat/completions"
+        e.ai.model = os.getenv("DEEPSEEK_MODEL") or "deepseek-flash"
+        e.ai.auth, e.ai.legacy = "bearer", True
         return {
             "account_part": "deepseek-settings",
             "message": "Ключ DeepSeek сохранён.",
         }
+
+    @web.post("/account/ai")
+    async def ai_settings(request: Request):
+        f = await request.form()
+        url = str(f.get("url", "")).strip()
+        model = str(f.get("model", "")).strip()
+        auth = str(f.get("auth", ""))
+        key = str(f.get("key", "")).strip()
+        try:
+            parts = urlsplit(url)
+            valid_url = (parts.scheme in {"http", "https"} and parts.hostname
+                         and parts.port != 0 and not parts.username and not parts.password
+                         and not parts.query and not parts.fragment and len(url) <= 2048
+                         and all(33 <= ord(c) <= 126 for c in url))
+        except ValueError:
+            valid_url = False
+        if not valid_url:
+            raise ValueError("Укажите полный HTTP(S) URL без логина, пароля, параметров и фрагмента.")
+        if not model or len(model) > 256 or any(ord(c) < 32 for c in model):
+            raise ValueError("Укажите название модели до 256 знаков.")
+        if auth not in {"bearer", "none"}:
+            raise ValueError("Выберите способ авторизации.")
+        if key and (len(key) > 512 or not key.isascii() or not all(33 <= ord(c) <= 126 for c in key)):
+            raise ValueError("Ключ должен быть одним значением без пробелов.")
+        e = engine()
+        old = e.db.one("SELECT * FROM ai_config WHERE id=1")
+        if auth == "bearer" and not key:
+            if old and old["url"] == url and old["auth"] == "bearer":
+                key = old["api_key"]
+            elif not old and getattr(e.ai, "url", "") == url and getattr(e.ai, "auth", "bearer") == "bearer":
+                key = e.ai.key
+            if not key:
+                raise ValueError("Введите ключ для этого адреса API.")
+        if auth == "none":
+            key = ""
+        e.db.run("INSERT OR REPLACE INTO ai_config(id,url,model,auth,api_key) VALUES(1,?,?,?,?)", (url, model, auth, key))
+        e.ai.url, e.ai.model, e.ai.auth, e.ai.key, e.ai.legacy = url, model, auth, key, False
+        return {"account_part": "deepseek-settings", "message": "Настройки API сохранены."}
 
     @web.post("/dialogs")
     async def dialogs():

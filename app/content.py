@@ -190,19 +190,21 @@ PROMPT = """Ты готовишь отклик кандидата. Данные 
 
 
 class DeepSeek:
-    def __init__(self, key, model):
+    def __init__(self, key, model, url="https://api.deepseek.com/chat/completions", auth="bearer", legacy=True):
         self.key = key
         self.model = model
+        self.url = url
+        self.auth = auth
+        self.legacy = legacy
         self.client = httpx.AsyncClient(timeout=httpx.Timeout(65, connect=12))
 
     async def analyze(self, post, resume):
-        if not self.key:
-            raise ValueError("Добавьте ключ DeepSeek в разделе «Аккаунт».")
+        if self.auth == "bearer" and not self.key:
+            raise ValueError("Добавьте ключ API в разделе «Аккаунт».")
         payload = {
             "model": self.model,
             "response_format": {"type": "json_object"},
             "max_tokens": 2000,
-            "thinking": {"type": "disabled"},
             "messages": [
                 {"role": "system", "content": PROMPT},
                 {
@@ -213,15 +215,20 @@ class DeepSeek:
                 },
             ],
         }
+        if self.legacy:
+            payload["thinking"] = {"type": "disabled"}
+        url, key, auth = self.url, self.key, self.auth
         for attempt in range(2):
-            r = await self.client.post(
-                "https://api.deepseek.com/chat/completions",
-                json=payload,
-                headers={"Authorization": "Bearer " + self.key},
-            )
+            try:
+                r = await self.client.post(
+                    url, json=payload,
+                    headers={"Authorization": "Bearer " + key} if auth == "bearer" else {},
+                )
+            except httpx.RequestError:
+                raise ValueError("Не удалось связаться с API модели. Проверьте адрес и соединение.") from None
             if r.is_error:
                 raise ValueError(
-                    f"DeepSeek вернул HTTP {r.status_code}. Проверьте ключ, баланс и доступность API."
+                    f"API модели вернул HTTP {r.status_code}. Проверьте ключ, баланс и доступность API."
                 )
             try:
                 raw = r.json()["choices"][0]["message"]["content"]
@@ -234,5 +241,5 @@ class DeepSeek:
             except (KeyError, IndexError, TypeError, ValueError, ValidationError):
                 if attempt:
                     raise ValueError(
-                        "DeepSeek дважды вернул пустой или неполный ответ. Повторите разбор."
+                        "API модели дважды вернул пустой или неполный ответ. Повторите разбор."
                     )

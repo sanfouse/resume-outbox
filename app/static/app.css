@@ -20,6 +20,7 @@ body {
 }
 button,
 input,
+select,
 textarea {
   font: inherit;
   color: inherit;
@@ -45,6 +46,7 @@ a:hover {
 button:focus-visible,
 a:focus-visible,
 input:focus-visible,
+select:focus-visible,
 textarea:focus-visible,
 summary:focus-visible {
   outline: 3px solid #80b38c;
@@ -772,6 +774,7 @@ dialog::backdrop {
   margin-top: 4px;
 }
 .panel-content input:not([type="checkbox"]),
+.panel-content select,
 textarea {
   display: block;
   width: 100%;

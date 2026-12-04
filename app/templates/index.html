@@ -47,7 +47,7 @@
 {% elif tab=='queue' %}
 <h2>{{ 'Черновиков пока нет' if ready else 'Подготовьте первый отклик' }}</h2>
 <p>{{ 'Запустите поиск, чтобы получить отклики на подходящие вакансии.' if ready else 'Подключите Telegram, загрузите резюме и добавьте чаты с вакансиями.' }}</p>
-{% if not ready %}<button class="outline" data-panel="{{ 'account' if not tg.user or not ai_key else 'resume' if not resume else 'sources' }}">Продолжить настройку <span aria-hidden="true">→</span></button>{% endif %}
+{% if not ready %}<button class="outline" data-panel="{{ 'account' if not tg.user or (ai_auth == 'bearer' and not ai_key) else 'resume' if not resume else 'sources' }}">Продолжить настройку <span aria-hidden="true">→</span></button>{% endif %}
 {% elif tab=='sent' %}<h2>Отправленных откликов пока нет</h2><p>Здесь появятся письма, которые принял Telegram.</p>
 {% else %}<h2>Пропущенных вакансий пока нет</h2><p>Сюда попадают карточки, которые вы пропустили.</p>{% endif %}
 </div>

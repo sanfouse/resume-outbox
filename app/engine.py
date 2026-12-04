@@ -20,6 +20,8 @@ class Engine:
         self.activity = ""
         self.error = ""
         self.tasks = []
+        self.pause_epoch = 0
+        self.requested_sources = None
 
     def start(self):
         self.tasks = [asyncio.create_task(self.tg.restore())]
@@ -50,24 +52,32 @@ class Engine:
             return "Загрузите резюме и подтвердите его текст."
         if not self.db.one("SELECT 1 FROM sources WHERE active=1"):
             return "Добавьте хотя бы один чат с вакансиями."
-        if not self.ai.key:
-            return "Добавьте ключ DeepSeek в разделе «Аккаунт»."
+        if getattr(self.ai, "auth", "bearer") == "bearer" and not self.ai.key:
+            return "Добавьте ключ API в разделе «Аккаунт»."
         return ""
 
     async def scan_if_due(self):
         s = self.db.settings()
         due = s["background"] and time.time() - s["last_scan"] >= 300
         if (
-            not (self.requested or due)
+            s["processing_paused"]
+            or not (self.requested or due)
             or self.readiness()
             or s["flood_until"] > time.time()
         ):
             return False
+        epoch = self.pause_epoch
+        selected = self.requested_sources if self.requested else None
+        self.requested_sources = None
         self.scanning, self.requested, self.error = True, False, ""
         try:
             for source in self.db.all(
                 "SELECT * FROM sources WHERE active=1 ORDER BY id"
             ):
+                if self.interrupted(epoch):
+                    break
+                if selected is not None and source["id"] not in selected:
+                    continue
                 self.activity = source["title"]
                 if not source["start_at"]:
                     self.db.run(
@@ -78,10 +88,15 @@ class Engine:
                         "SELECT * FROM sources WHERE id=?", (source["id"],)
                     )
                 try:
+                    completed = True
                     async for post in self.tg.posts(source):
+                        if self.interrupted(epoch):
+                            completed = False
+                            break
                         if not self.db.one(
                             "SELECT active FROM sources WHERE id=?", (source["id"],)
                         )[0]:
+                            completed = False
                             break
                         keep = (
                             bool(post.text.strip())
@@ -89,14 +104,17 @@ class Engine:
                         )
                         keep = keep and matches(post.text, s["required"], s["excluded"])
                         self.db.ingest(
-                            source["id"], post, self.db.settings()["resume"], keep
+                            source["id"], post, self.db.settings()["resume"], keep,
+                            auto_eligible=not source["reload_pending"],
                         )
-                    self.db.run(
-                        "UPDATE sources SET error='' WHERE id=?", (source["id"],)
-                    )
+                    if completed:
+                        self.db.run(
+                            "UPDATE sources SET error='', reload_pending=0 WHERE id=?", (source["id"],)
+                        )
                 except errors.FloodWaitError as exc:
                     self.db.pause(exc.seconds)
-                    self.requested = True
+                    if not self.interrupted(epoch):
+                        self.requested = True
                     break
                 except (errors.RPCError, OSError, ValueError, RuntimeError) as exc:
                     self.db.run(
@@ -105,16 +123,32 @@ class Engine:
                     )
         finally:
             self.scanning, self.activity = False, ""
-            self.db.run("UPDATE settings SET last_scan=?", (time.time(),))
+            if not self.interrupted(epoch):
+                self.db.run("UPDATE settings SET last_scan=?", (time.time(),))
         return True
 
+    def interrupted(self, epoch):
+        return self.pause_epoch != epoch or bool(self.db.settings()["processing_paused"])
+
+    def set_paused(self, paused):
+        if paused:
+            self.pause_epoch += 1
+            self.requested = False
+            self.requested_sources = None
+        self.db.run("UPDATE settings SET processing_paused=? WHERE id=1", (int(paused),))
+
     async def analyze_one(self):
+        if self.db.settings()["processing_paused"]:
+            return False
+        epoch = self.pause_epoch
         row = self.db.one("""SELECT i.*,r.text AS profile FROM items i JOIN resumes r ON r.id=i.resume
                              WHERE i.state='pending' ORDER BY i.id LIMIT 1""")
         if not row:
             return False
         try:
             result = await self.ai.analyze(row["post"], row["profile"])
+            if self.interrupted(epoch):
+                return False
             if not result.vacancy:
                 self.db.run(
                     "UPDATE items SET state='ignored' WHERE id=? AND state='pending'",
@@ -139,11 +173,13 @@ class Engine:
                 active = self.db.one(
                     "SELECT active FROM sources WHERE id=?", (row["source"],)
                 )[0]
-                if changed and target and active and since and row["posted"] > since:
+                if changed and target and active and row["auto_eligible"] and since and row["posted"] > since:
                     self.add_job(
                         row["id"], "apply", target, result.letter.strip(), True
                     )
         except (httpx.HTTPError, ValueError) as exc:
+            if self.interrupted(epoch):
+                return False
             self.db.run(
                 "UPDATE items SET state='analysis_error', note=? WHERE id=? AND state='pending'",
                 (describe(exc), row["id"]),
@@ -151,6 +187,9 @@ class Engine:
         return True
 
     async def find_contact(self, item):
+        if self.db.settings()["processing_paused"]:
+            raise ValueError("Сначала возобновите обработку.")
+        epoch = self.pause_epoch
         eligible = """i.id=? AND i.state='draft' AND i.target=''
             AND NOT EXISTS (SELECT 1 FROM jobs WHERE item=i.id AND kind='apply' AND state!='failed')"""
         row = self.db.one(
@@ -164,8 +203,10 @@ class Engine:
             result = await self.ai.analyze(row["post"], row["text"])
         except httpx.RequestError as exc:
             raise ValueError(
-                "Не удалось связаться с DeepSeek. Повторите поиск."
+                "Не удалось связаться с API модели. Повторите поиск."
             ) from exc
+        if self.interrupted(epoch):
+            raise ValueError("Обработка приостановлена; результат поиска не сохранён.")
         target, evidence, note = contact_details(row["post"], row["author"], result)
         changed = self.db.run(
             "UPDATE items AS i SET target=?,evidence=?,note=? WHERE " + eligible,
@@ -250,7 +291,7 @@ class Engine:
         self.db.run("UPDATE jobs SET state=?,detail=? WHERE id=?", (state, detail, job))
 
     async def send_one(self):
-        if not self.tg.user or self.db.settings()["flood_until"] > time.time():
+        if not self.tg.user or self.db.settings()["processing_paused"] or self.db.settings()["flood_until"] > time.time():
             return False
         job = self.db.one("""SELECT j.*,i.posted,s.active,r.filename,r.original FROM jobs j JOIN items i ON i.id=j.item JOIN sources s ON s.id=i.source
             JOIN resumes r ON r.id=i.resume WHERE j.state='queued' ORDER BY j.id LIMIT 1""")
@@ -262,6 +303,7 @@ class Engine:
         ):
             self.db.run("DELETE FROM jobs WHERE id=?", (job["id"],))
             return True
+        epoch = self.pause_epoch
         try:
             peer, media = await self.tg.prepare(
                 job["target"], job["filename"], job["original"]
@@ -270,8 +312,13 @@ class Engine:
             self.db.pause(exc.seconds)
             return False
         except (errors.RPCError, OSError, ValueError, RuntimeError) as exc:
+            if self.interrupted(epoch):
+                return False
             self.job_state(job["id"], "failed", describe(exc))
             return True
+        # A pause may have happened even if processing has since resumed.
+        if self.interrupted(epoch):
+            return False
         # Settings can change while resolving the recipient or uploading the file.
         claim = self.db.run(
             "UPDATE jobs SET state='sending',peer=? WHERE id=? AND random_id=? AND state='queued'",

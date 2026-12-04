@@ -36,28 +36,28 @@
 </section>
 <div class="divider"></div>
 <section id="deepseek-settings">
-  <h3>DeepSeek</h3>
-  {% if ai_key %}
-    <p class="connected"><span class="dot green"></span> Ключ сохранён</p>
-    <details><summary>Заменить ключ</summary>
-  {% endif %}
-  <form action="/account/deepseek" method="post" autocomplete="off">
-    <label>Ключ API DeepSeek<input type="password" name="key" required maxlength="512" autocomplete="off" spellcheck="false"></label>
-    <a href="https://platform.deepseek.com/api_keys" target="_blank" rel="noreferrer">Получить ключ ↗</a>
-    <div><button class="outline">Сохранить ключ</button></div>
+  <h3>Модель и API</h3>
+  <p>Публикации и текст резюме отправляются на указанный адрес. Используйте HTTPS для удалённых серверов.</p>
+  <form action="/account/ai" method="post" autocomplete="off">
+    <label>Полный URL chat completions<input name="url" type="url" value="{{ ai_url }}" required maxlength="2048"></label>
+    <label>Модель<input name="model" value="{{ ai_model }}" required maxlength="256"></label>
+    <label>Авторизация<select name="auth"><option value="bearer" {% if ai_auth=='bearer' %}selected{% endif %}>Bearer API key</option><option value="none" {% if ai_auth=='none' %}selected{% endif %}>Без авторизации</option></select></label>
+    <label>Ключ API<input type="password" name="key" maxlength="512" autocomplete="new-password" spellcheck="false"></label>
+    <small>При неизменном адресе пустое поле сохраняет имеющийся ключ. При смене адреса введите ключ заново. {% if ai_key %}Ключ задан.{% endif %}</small>
+    <div><button class="outline">Сохранить настройки API</button></div>
   </form>
-  {% if ai_key %}</details>{% endif %}
+  <details><summary>Вернуться к DeepSeek</summary><form action="/account/deepseek" method="post" autocomplete="off"><label>Ключ API DeepSeek<input type="password" name="key" required maxlength="512" autocomplete="new-password"></label><button class="outline">Сохранить ключ DeepSeek</button></form></details>
 </section>
 {% elif panel=='resume' %}
-<h3>Резюме для откликов</h3><p>Получатель увидит оригинальный файл. Для подготовки письма DeepSeek получит проверенный вами текст.</p>
+<h3>Резюме для откликов</h3><p>Получатель увидит оригинальный файл. Для подготовки письма выбранный сервис получит проверенный вами текст.</p>
 <form method="post" action="/resume/upload" enctype="multipart/form-data"><label>Файл PDF или DOCX, до 10 МБ<input name="file" type="file" accept=".pdf,.docx" required></label><button class="outline">Загрузить файл</button></form>
 {% if file %}<div class="divider"></div><form method="post" action="/resume/confirm"><h3 class="filename">{{ file.filename }}</h3><input type="hidden" name="id" value="{{ file.id }}"><label>Текст для сопроводительного письма<textarea rows="11" name="text" required maxlength="80000" placeholder="Вставьте текст резюме, если файл содержит скан">{{ file.text }}</textarea></label><button class="primary">Сохранить резюме</button></form>{% endif %}
 {% elif panel=='sources' %}
-<h3>Чаты с вакансиями</h3><p>Добавляйте источники, публикации которых разрешено передавать в DeepSeek.</p>
+<h3>Чаты с вакансиями</h3><p>Добавляйте источники, публикации которых разрешено передавать выбранному сервису.</p>
 {% if sources %}<ul class="source-list">{% for src in sources %}<li data-username="{{ src.username or '' }}"><span>{{ src.title }}</span><form method="post" action="/sources/{{ src.id }}/remove"><button class="quiet" aria-label="Убрать {{ src.title }}">Убрать</button></form></li>{% endfor %}</ul>{% endif %}
 <form action="/sources" method="post"><label>Ссылки или @username, по одному на строку<textarea name="refs" rows="4" placeholder="@jobs_chat&#10;https://t.me/jobs_channel"></textarea></label>
 <button type="button" class="outline" data-go-chats="{{ go_chats|join(' ') }}">Подставить список для Go</button>
-<button type="button" id="load-dialogs" class="outline">Выбрать из диалогов</button><div id="dialog-list"></div><button class="primary">Добавить чаты</button></form>
+<button type="button" id="load-dialogs" class="outline">Обновить список диалогов</button><div id="dialog-list"></div><button class="primary">Добавить чаты</button></form>
 {% elif panel=='filters' %}
 <h3>Слова для отбора вакансий</h3><p>Поиск учитывает границы слов и игнорирует регистр. Пустой фильтр пропускает все публикации на разбор.</p>
 <form action="/filters" method="post"><label>Обязательные условия<textarea rows="4" name="required" placeholder="Go | Golang&#10;Backend">{{ settings.required }}</textarea><small>Каждая строка обязательна. Через | можно задать варианты.</small></label>

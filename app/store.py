@@ -28,6 +28,10 @@ class Store:
                 deepseek_key TEXT NOT NULL DEFAULT ''
             );
             INSERT OR IGNORE INTO connections (id) VALUES (1);
+            CREATE TABLE IF NOT EXISTS ai_config (
+                id INTEGER PRIMARY KEY CHECK(id=1), url TEXT NOT NULL,
+                model TEXT NOT NULL, auth TEXT NOT NULL, api_key TEXT NOT NULL
+            );
             CREATE TABLE IF NOT EXISTS sources (
                 id INTEGER PRIMARY KEY, title TEXT NOT NULL, username TEXT, cursor INTEGER DEFAULT 0,
                 start_at REAL NOT NULL, active INTEGER DEFAULT 1, error TEXT DEFAULT ''
@@ -48,6 +52,18 @@ class Store:
             CREATE INDEX IF NOT EXISTS items_state ON items(state,id);
             CREATE INDEX IF NOT EXISTS jobs_state ON jobs(state,id);
         """)
+        columns = {row["name"] for row in self.conn.execute("PRAGMA table_info(settings)")}
+        if "processing_paused" not in columns:
+            self.conn.execute("ALTER TABLE settings ADD COLUMN processing_paused INTEGER NOT NULL DEFAULT 0")
+            self.conn.commit()
+        for table, column, definition in (
+            ("sources", "reload_pending", "INTEGER NOT NULL DEFAULT 0"),
+            ("items", "auto_eligible", "INTEGER NOT NULL DEFAULT 1"),
+        ):
+            columns = {row["name"] for row in self.conn.execute(f"PRAGMA table_info({table})")}
+            if column not in columns:
+                self.conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {definition}")
+        self.conn.commit()
         # Only a job which crossed the sendMedia boundary has an ambiguous outcome.
         self.run(
             "UPDATE jobs SET state='unknown', detail='Проверьте переписку в Telegram.' WHERE state='sending'"
@@ -66,12 +82,12 @@ class Store:
     def settings(self):
         return self.one("SELECT * FROM settings WHERE id=1")
 
-    def ingest(self, source, message, resume, keep):
+    def ingest(self, source, message, resume, keep, auto_eligible=True):
         with self.conn:
             if keep:
                 self.conn.execute(
                     """INSERT OR IGNORE INTO items
-                    (source,msg,posted,url,post,author,resume) VALUES(?,?,?,?,?,?,?)""",
+                    (source,msg,posted,url,post,author,resume,auto_eligible) VALUES(?,?,?,?,?,?,?,?)""",
                     (
                         source,
                         message.id,
@@ -80,6 +96,7 @@ class Store:
                         message.text,
                         message.author,
                         resume,
+                        int(auto_eligible),
                     ),
                 )
             self.conn.execute(

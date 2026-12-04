@@ -125,6 +125,9 @@ async function refresh() {
     for (const box of incomingFilter.querySelectorAll('input[name="status"]'))
       box.checked = checkedStatuses.includes(box.value);
   }
+  const previousReload = document.querySelector("[data-reload-plan]");
+  const savedReload = previousReload ? new FormData(previousReload) : null;
+  const reprocess = document.querySelector("#reload-reprocess")?.checked;
   const checked = new Set(
     [...document.querySelectorAll(".select-item:checked")].map(
       (el) => el.value,
@@ -139,6 +142,15 @@ async function refresh() {
     "meta[name=local-token]",
   ).content;
   document.querySelector("#workspace").replaceWith(workspace);
+  const reprocessInput = workspace.querySelector("#reload-reprocess");
+  if (reprocessInput && !reprocessInput.disabled) reprocessInput.checked = !!reprocess;
+  const reload = workspace.querySelector("[data-reload-plan]");
+  if (reload && savedReload) {
+    for (const field of reload.querySelectorAll('input[type="checkbox"]')) {
+      field.checked = savedReload.getAll(field.name).includes(field.value);
+    }
+    reload.elements.days.value = savedReload.get("days") || "3";
+  }
   if (filterFocus) document.getElementById(filterFocus)?.focus({ preventScroll: true });
   document
     .querySelector("#account-button")
@@ -230,16 +242,31 @@ document.addEventListener("submit", async (ev) => {
   const form = ev.target;
   if (form.method !== "post") return;
   ev.preventDefault();
+  if (!form.hasAttribute("data-reload-plan") && form.dataset.confirm && !window.confirm(form.dataset.confirm)) return;
   const button = ev.submitter || form.querySelector("button");
   if (button.disabled) return;
   const data = new FormData(form);
+  if (form.dataset.confirm) data.set("confirmed", "1");
   button.disabled = true;
   if (form.action.endsWith("/account/qr")) {
     button.dataset.label = button.textContent;
     button.textContent = "Подключение…";
   }
   try {
+    if (form.hasAttribute("data-reload-plan")) {
+      const preview = await post("/scan/reload/preview", data);
+      const period = preview.days ? `за ${preview.days} дн` : "за всю доступную историю";
+      const history = preview.reload_history ? "История чатов будет загружена из Telegram; новые сообщения после фильтрации могут вызвать дополнительные платные запросы к модели." : "История чатов не загружается.";
+      const analysis = preview.reprocess ? `Повторный разбор сохранённых записей: ${preview.count}; это вызовет дополнительные запросы к модели и может стоить денег.` : "Повторного разбора сохранённых записей не будет.";
+      if (!window.confirm(`Чатов: ${preview.chats}; период ${period}. ${history} ${analysis} Готовые черновики и история заданий останутся; автоматической отправки повторно обработанных записей не будет.`)) return;
+      data.set("plan", preview.plan);
+      data.set("confirmed", "1");
+    }
     const result = await post(form.action, data);
+    if (form.action.endsWith("/scan/reload")) {
+      const option = document.querySelector("#reload-reprocess");
+      if (option) option.checked = false;
+    }
     if (result.close && drawer.open) drawer.close();
     if (result.panel) await openPanel(result.panel);
     if (result.account_part) await refreshAccountPart(result.account_part);

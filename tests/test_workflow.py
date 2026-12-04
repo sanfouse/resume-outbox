@@ -1,3 +1,4 @@
+import asyncio
 import io
 import json
 import tempfile
@@ -230,6 +231,246 @@ class Workflow(unittest.IsolatedAsyncioTestCase):
         await self.e.scan_if_due()
         while await self.e.analyze_one():
             pass
+
+    async def reload_plan(self, *, sources=None, days="3", history=True, reprocess=False):
+        data = {"source": sources or ["-1000000000123"], "days": days}
+        if history:
+            data["reload_history"] = "1"
+        if reprocess:
+            data["reprocess"] = "1"
+        return await self.send("/scan/reload/preview", data=data)
+
+    async def run_reload(self, plan):
+        return await self.send("/scan/reload", data={"confirmed": "1", "plan": plan["plan"]})
+
+    async def test_reload_can_reprocess_ignored_and_errors_without_touching_history(self):
+        await self.scan([self.post(i) for i in range(1, 6)])
+        self.db.run("UPDATE items SET state='ignored' WHERE msg IN (1, 4, 5)")
+        self.db.run("UPDATE items SET state='analysis_error', note='old error' WHERE msg=2")
+        self.db.run("UPDATE items SET posted=? WHERE msg=5", (time.time() - 4 * 86400,))
+        self.db.run("INSERT INTO jobs(item,kind,target,letter,automatic,random_id,state) VALUES(4,'apply','@hiring_team','sent',0,999,'sent')")
+        self.db.run("UPDATE settings SET auto_since=?", (time.time() - 3600,))
+        plan = await self.reload_plan(reprocess=True)
+        self.assertEqual(plan["count"], 2)
+        response = await self.run_reload(plan)
+        self.assertIn("повторный разбор: 2", response["message"])
+        self.assertEqual([(r["msg"], r["state"], r["auto_eligible"]) for r in self.db.all("SELECT msg,state,auto_eligible FROM items ORDER BY msg")], [(1,"pending",0),(2,"pending",0),(3,"draft",1),(4,"ignored",1),(5,"ignored",1)])
+        self.assertEqual(self.db.one("SELECT note FROM items WHERE msg=2")[0], "")
+        self.assertEqual(self.db.one("SELECT state FROM jobs WHERE item=4")[0], "sent")
+        await self.e.analyze_one()
+        await self.e.analyze_one()
+        self.assertEqual(self.db.one("SELECT count(*) FROM jobs")[0], 1)
+        self.assertEqual(len(self.requests), 7)
+
+    async def test_reload_reprocess_rejects_stale_confirmation(self):
+        await self.scan([self.post()])
+        self.db.run("UPDATE items SET state='ignored'")
+        plan = await self.reload_plan(reprocess=True)
+        self.db.run("UPDATE items SET state='analysis_error'")
+        response = await self.http.post("/scan/reload", data={"confirmed": "1", "plan": plan["plan"]})
+        self.assertEqual(response.status_code, 400)
+        self.assertEqual(self.db.one("SELECT state FROM items")[0], "analysis_error")
+        self.assertEqual(self.db.one("SELECT reload_pending FROM sources")[0], 0)
+
+    async def test_forced_reload_preserves_cards_and_never_auto_sends_restored_posts(self):
+        await self.scan([self.post(5)])
+        await self.send("/items/1/edit", data={"target": "@hiring_team", "letter": "Мой сохранённый черновик"})
+        await self.send("/mode/auto", data={"enabled": "1"})
+        denied = await self.http.post("/scan/reload", data={})
+        self.assertEqual(denied.status_code, 400)
+        await self.run_reload(await self.reload_plan())
+        self.assertEqual(self.db.one("SELECT reload_pending FROM sources")[0], 1)
+        self.assertEqual(self.db.one("SELECT cursor FROM sources")[0], 0)
+        self.tg.feed = [self.post(4), self.post(5)]
+        await self.e.scan_if_due()
+        self.assertEqual(self.db.one("SELECT reload_pending FROM sources")[0], 0)
+        self.assertEqual(self.db.one("SELECT count(*) FROM items")[0], 2)
+        self.assertEqual(self.db.one("SELECT letter FROM items WHERE msg=5")[0], "Мой сохранённый черновик")
+        self.assertEqual(self.db.one("SELECT auto_eligible FROM items WHERE msg=4")[0], 0)
+        await self.e.analyze_one()
+        self.assertEqual(self.db.one("SELECT state FROM items WHERE msg=4")[0], "draft")
+        self.assertEqual(self.db.one("SELECT count(*) FROM jobs")[0], 0)
+
+    async def test_forced_reload_requires_idle_unpaused_and_preserves_pending_on_interrupt(self):
+        await self.send("/maintenance/pause", data={"paused": "1"})
+        self.assertEqual((await self.http.post("/scan/reload/preview", data={"source": "-1000000000123", "days": "3", "reload_history": "1"})).status_code, 400)
+        await self.send("/maintenance/pause", data={"paused": "0"})
+        self.e.scanning = True
+        self.assertEqual((await self.http.post("/scan/reload/preview", data={"source": "-1000000000123", "days": "3", "reload_history": "1"})).status_code, 400)
+        self.e.scanning = False
+        await self.run_reload(await self.reload_plan())
+        entered, release = asyncio.Event(), asyncio.Event()
+        async def delayed_posts(source):
+            entered.set()
+            await release.wait()
+            yield self.post()
+        self.tg.posts = delayed_posts
+        task = asyncio.create_task(self.e.scan_if_due())
+        await entered.wait()
+        await self.send("/maintenance/pause", data={"paused": "1"})
+        release.set()
+        await task
+        self.assertEqual(self.db.one("SELECT reload_pending FROM sources")[0], 1)
+        self.assertEqual(self.db.one("SELECT cursor FROM sources")[0], 0)
+
+    async def test_reload_scope_range_modes_and_one_use_confirmation(self):
+        await self.scan([self.post(1), self.post(2)])
+        source = self.db.one("SELECT id FROM sources")[0]
+        self.db.run("INSERT INTO sources(id,title,username,start_at,cursor) VALUES(-888,'Другой','other',1,77)")
+        self.db.run("UPDATE items SET state='skipped' WHERE msg=1")
+        self.db.run("UPDATE items SET state='ignored', posted=? WHERE msg=2", (time.time()-10*86400,))
+        self.db.run("INSERT INTO items(source,msg,posted,url,post,resume,state) VALUES(-888,44,?,'https://example.test','post',?,'ignored')", (time.time(), self.db.settings()["resume"]))
+        plan = await self.reload_plan(sources=[str(source)], days="30", history=False, reprocess=True)
+        self.assertEqual(plan["count"], 2)
+        await self.run_reload(plan)
+        self.assertEqual(self.db.one("SELECT cursor FROM sources WHERE id=-888")[0], 77)
+        self.assertEqual(self.db.one("SELECT state FROM items WHERE source=-888")[0], 'ignored')
+        self.assertEqual(self.db.one("SELECT count(*) FROM items WHERE source=? AND state='pending' AND auto_eligible=0", (source,))[0], 2)
+        again = await self.http.post("/scan/reload", data={"confirmed":"1", "plan":plan["plan"]})
+        self.assertEqual(again.status_code, 400)
+        self.assertFalse(self.e.requested)
+
+    async def test_reload_selected_source_does_not_scan_other_chats(self):
+        source = self.db.one("SELECT id FROM sources")[0]
+        self.db.run("UPDATE sources SET cursor=77 WHERE id=?", (source,))
+        self.db.run("INSERT INTO sources(id,title,username,start_at,cursor) VALUES(-888,'Другой','other',1,88)")
+        seen = []
+        async def capture(source):
+            seen.append(source["id"])
+            if False: yield None
+        self.tg.posts = capture
+        plan = await self.reload_plan(sources=[str(source)], days="0")
+        await self.run_reload(plan)
+        await self.e.scan_if_due()
+        self.assertEqual(seen, [source])
+        self.assertEqual(self.db.one("SELECT cursor FROM sources WHERE id=-888")[0], 88)
+
+    async def test_pause_during_scan_does_not_advance_cursor(self):
+        entered, release = asyncio.Event(), asyncio.Event()
+        async def delayed_posts(source):
+            entered.set()
+            await release.wait()
+            yield self.post()
+        self.tg.posts = delayed_posts
+        await self.send("/scan")
+        task = asyncio.create_task(self.e.scan_if_due())
+        await entered.wait()
+        await self.send("/maintenance/pause", data={"paused": "1"})
+        await self.send("/maintenance/pause", data={"paused": "0"})
+        release.set()
+        await task
+        self.assertEqual(self.db.one("SELECT cursor FROM sources")[0], 0)
+        self.assertEqual(self.db.one("SELECT count(*) FROM items")[0], 0)
+
+    async def test_paused_state_persists_in_database(self):
+        await self.send("/maintenance/pause", data={"paused": "1"})
+        from app.store import Store
+        other = Store(self.folder)
+        try:
+            self.assertEqual(other.settings()["processing_paused"], 1)
+        finally:
+            other.conn.close()
+
+    async def test_pause_during_prepare_never_delivers_even_after_resume(self):
+        await self.scan([self.post()])
+        await self.send("/queue/apply", data={"item": "1"})
+        entered, release = asyncio.Event(), asyncio.Event()
+        original = self.tg.prepare
+        async def slow_prepare(*args):
+            entered.set()
+            await release.wait()
+            return await original(*args)
+        self.tg.prepare = slow_prepare
+        task = asyncio.create_task(self.e.send_one())
+        await entered.wait()
+        await self.send("/maintenance/pause", data={"paused": "1"})
+        await self.send("/maintenance/pause", data={"paused": "0"})
+        release.set()
+        self.assertFalse(await task)
+        self.assertEqual(self.tg.sent, [])
+        self.assertEqual(self.db.one("SELECT state FROM jobs")[0], "queued")
+
+    async def test_cleanup_during_prepare_cannot_send_removed_job(self):
+        await self.scan([self.post()])
+        await self.send("/queue/apply", data={"item": "1"})
+        entered, release = asyncio.Event(), asyncio.Event()
+        original = self.tg.prepare
+        async def slow_prepare(*args):
+            entered.set()
+            await release.wait()
+            return await original(*args)
+        self.tg.prepare = slow_prepare
+        task = asyncio.create_task(self.e.send_one())
+        await entered.wait()
+        await self.send("/maintenance/pause", data={"paused": "1"})
+        await self.send("/maintenance/clear-queue", data={"confirmed": "1", "revision": str(self.db.conn.total_changes)})
+        await self.send("/maintenance/pause", data={"paused": "0"})
+        release.set()
+        self.assertFalse(await task)
+        self.assertEqual(self.tg.sent, [])
+        self.assertEqual(self.db.one("SELECT count(*) FROM jobs")[0], 0)
+        self.assertEqual(self.db.one("SELECT state FROM items")[0], "draft")
+
+    async def test_pause_during_delivery_keeps_honest_sending_state(self):
+        await self.scan([self.post()])
+        await self.send("/queue/apply", data={"item": "1"})
+        entered, release = asyncio.Event(), asyncio.Event()
+        original = self.tg.deliver
+        async def slow_deliver(*args):
+            entered.set()
+            await release.wait()
+            await original(*args)
+        self.tg.deliver = slow_deliver
+        task = asyncio.create_task(self.e.send_one())
+        await entered.wait()
+        await self.send("/maintenance/pause", data={"paused": "1"})
+        self.assertEqual(self.db.one("SELECT state FROM jobs")[0], "sending")
+        self.assertIn("отправляются: 1", (await self.http.get("/")).text)
+        release.set()
+        await task
+        self.assertEqual(self.db.one("SELECT state FROM jobs")[0], "sent")
+        self.assertFalse(await self.e.send_one())
+
+    async def test_pause_discards_inflight_analysis_even_if_resumed(self):
+        self.tg.feed = [self.post()]
+        await self.send("/scan")
+        await self.e.scan_if_due()
+        entered, release = asyncio.Event(), asyncio.Event()
+        async def slow_analyze(*args):
+            entered.set()
+            await release.wait()
+            return vacancy()
+        self.e.ai.analyze = slow_analyze
+        task = asyncio.create_task(self.e.analyze_one())
+        await entered.wait()
+        await self.send("/maintenance/pause", data={"paused": "1"})
+        await self.send("/maintenance/pause", data={"paused": "0"})
+        release.set()
+        self.assertFalse(await task)
+        self.assertEqual(self.db.one("SELECT state FROM items")[0], "pending")
+
+    async def test_cleanup_requires_pause_confirmation_and_unchanged_revision(self):
+        await self.scan([self.post(1), self.post(2), self.post(3)])
+        await self.send("/queue/apply", data={"item": "1"})
+        await self.e.send_one()
+        await self.send("/queue/apply", data={"item": "2"})
+        revision = self.db.conn.total_changes
+        data = {"revision": str(revision), "confirmed": "1"}
+        self.assertEqual((await self.http.post("/maintenance/clear-queue", data=data)).status_code, 400)
+        await self.send("/maintenance/pause", data={"paused": "1"})
+        stale = await self.http.post("/maintenance/clear-queue", data=data)
+        self.assertEqual(stale.status_code, 400)
+        revision = self.db.conn.total_changes
+        denied = await self.http.post("/maintenance/clear-queue", data={"revision": str(revision)})
+        self.assertEqual(denied.status_code, 400)
+        await self.send("/maintenance/clear-queue", data={"revision": str(revision), "confirmed": "1"})
+        self.assertEqual([r[0] for r in self.db.all("SELECT state FROM jobs")], ["sent"])
+        revision = self.db.conn.total_changes
+        await self.send("/maintenance/delete-items", data={"revision": str(revision), "confirmed": "1"})
+        self.assertEqual([r[0] for r in self.db.all("SELECT id FROM items")], [1])
+        self.assertEqual(self.db.one("SELECT state FROM jobs")[0], "sent")
+        self.assertEqual(self.db.one("SELECT cursor FROM sources")[0], 3)
+        self.assertIsNotNone(self.db.settings()["resume"])
 
     async def test_manual_e2e_and_idempotency(self):
         await self.scan(
